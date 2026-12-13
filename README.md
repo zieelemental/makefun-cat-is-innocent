@@ -8,7 +8,9 @@ A prim orange cat sits with a halo and bow tie, eyes serenely closed,
 whistling innocently. Its own huge shadow on the wall behind it re-enacts
 the crime — rearing up and swatting a vase of flowers — while the real vase
 lies in coral shards on the floor. `main.py` draws the whole picture with
-Pillow shapes (supersampled 4x, then downscaled), deterministically and
+a small pure-standard-library rasterizer (scanline polygon/ellipse fills
+and stamped-circle strokes, supersampled 3x, then box-downsampled) and a
+hand-rolled PNG encoder — no third-party packages, deterministically and
 with no external requests or assets. It writes a 1024x1024 PNG to
 `$MAKEFUN_OUTPUT_DIR/entry.png`, defaulting to `/output/entry.png`.
 

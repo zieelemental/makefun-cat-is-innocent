@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """One Image: The Cat Is Innocent.
 
-A prim orange cat sits with a halo and bow tie, eyes serenely half-closed.
-Its own huge shadow on the wall behind it re-enacts the crime -- rearing up
-and swatting a vase -- while the real vase lies in shards on the floor.
-Drawn entirely with Pillow shapes at 4x and downscaled; deterministic,
-no external requests, no assets.
+A prim orange cat sits with a halo and bow tie, eyes serenely half-closed,
+whistling. Its own huge shadow on the wall behind it re-enacts the crime --
+rearing up and swatting a vase -- while the real vase lies in shards on
+the floor.
+
+Pure standard library only (math, os, struct, zlib): a small scanline
+rasterizer renders the scene at 3x into separate R/G/B planes, box-
+downsamples to 1024x1024, and writes the PNG with a hand-rolled encoder.
+Deterministic, no external requests, no assets.
 """
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
-
-S = 4                      # supersample factor
+S = 3                      # supersample factor
 W = H = 1024
-SS = W * S
+RW = W * S                 # render width/height
 
 # Palette
 CREAM = (248, 233, 201)
@@ -37,16 +41,207 @@ GREEN = (74, 148, 84)
 WATER = (150, 205, 225)
 
 
-def p(x, y):
-    return (x * S, y * S)
+class Canvas:
+    """RGB image as three bytearray planes; span fills at C speed.
 
+    All drawing coordinates are in 1024-space and scaled by S here.
+    Colours are (r, g, b) or (r, g, b, a); alpha spans blend through
+    per-channel bytes.translate tables.
+    """
 
-def box(x0, y0, x1, y1):
-    return [x0 * S, y0 * S, x1 * S, y1 * S]
+    def __init__(self, bg):
+        n = RW * RW
+        self.planes = [bytearray([bg[0]]) * n,
+                       bytearray([bg[1]]) * n,
+                       bytearray([bg[2]]) * n]
+        self._tables = {}
+        self._stamps = {}
+
+    # -- low level -----------------------------------------------------
+    def _table(self, value, alpha):
+        key = (value, alpha)
+        t = self._tables.get(key)
+        if t is None:
+            ia = 255 - alpha
+            t = bytes((value * alpha + d * ia + 127) // 255
+                      for d in range(256))
+            self._tables[key] = t
+        return t
+
+    def span(self, y, x0, x1, color):
+        """Fill render-space row y, columns [x0, x1)."""
+        if y < 0 or y >= RW:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 > RW:
+            x1 = RW
+        if x1 <= x0:
+            return
+        base = y * RW
+        a = color[3] if len(color) > 3 else 255
+        if a >= 255:
+            n = x1 - x0
+            for ch in range(3):
+                self.planes[ch][base + x0:base + x1] = \
+                    bytes([color[ch]]) * n
+        elif a > 0:
+            for ch in range(3):
+                plane = self.planes[ch]
+                seg = bytes(plane[base + x0:base + x1])
+                plane[base + x0:base + x1] = \
+                    seg.translate(self._table(color[ch], a))
+
+    # -- shapes (1024-space) -------------------------------------------
+    def rect(self, x0, y0, x1, y1, color):
+        rx0, rx1 = int(round(x0 * S)), int(round(x1 * S))
+        for y in range(int(round(y0 * S)), int(round(y1 * S))):
+            self.span(y, rx0, rx1, color)
+
+    def polygon(self, points, color):
+        """Scanline even-odd fill with an active edge table."""
+        pts = [(x * S, y * S) for x, y in points]
+        edges = []          # (ymin, ymax, x_at_ymin, dx_per_y)
+        n = len(pts)
+        for i in range(n):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % n]
+            if y0 == y1:
+                continue
+            if y0 > y1:
+                x0, y0, x1, y1 = x1, y1, x0, y0
+            edges.append((y0, y1, x0, (x1 - x0) / (y1 - y0)))
+        if not edges:
+            return
+        edges.sort()
+        y_start = max(0, int(math.ceil(edges[0][0] - 0.5)))
+        y_end = min(RW - 1, int(math.floor(max(e[1] for e in edges) - 0.5)))
+        active = []
+        ei = 0
+        for y in range(y_start, y_end + 1):
+            yc = y + 0.5
+            while ei < len(edges) and edges[ei][0] <= yc:
+                active.append(edges[ei])
+                ei += 1
+            if active:
+                active = [e for e in active if e[1] > yc]
+            xs = sorted(e[2] + (yc - e[0]) * e[3] for e in active)
+            for i in range(0, len(xs) - 1, 2):
+                self.span(y, int(round(xs[i])), int(round(xs[i + 1])), color)
+
+    def ellipse(self, cx, cy, rx, ry, color):
+        rcx, rcy = cx * S, cy * S
+        rrx, rry = rx * S, ry * S
+        y0 = max(0, int(math.ceil(rcy - rry - 0.5)))
+        y1 = min(RW - 1, int(math.floor(rcy + rry - 0.5)))
+        for y in range(y0, y1 + 1):
+            t = (y + 0.5 - rcy) / rry
+            if t * t >= 1.0:
+                continue
+            dx = rrx * math.sqrt(1.0 - t * t)
+            self.span(y, int(round(rcx - dx)), int(round(rcx + dx)), color)
+
+    def ellipse_box(self, x0, y0, x1, y1, color):
+        self.ellipse((x0 + x1) / 2, (y0 + y1) / 2,
+                     (x1 - x0) / 2, (y1 - y0) / 2, color)
+
+    def rot_ellipse(self, cx, cy, rx, ry, angle_deg, color):
+        """Filled ellipse rotated by angle (visual CCW positive)."""
+        a = math.radians(angle_deg)
+        ca, sa = math.cos(a), math.sin(a)
+        pts = []
+        for k in range(72):
+            t = 2 * math.pi * k / 72
+            ex, ey = rx * math.cos(t), ry * math.sin(t)
+            pts.append((cx + ex * ca + ey * sa, cy - ex * sa + ey * ca))
+        self.polygon(pts, color)
+
+    def ring(self, cx, cy, rx, ry, width, color):
+        """Elliptical outline of given stroke width (1024-space)."""
+        hw = width / 2
+        orx, ory = (rx + hw) * S, (ry + hw) * S
+        irx, iry = max(1.0, (rx - hw) * S), max(1.0, (ry - hw) * S)
+        rcx, rcy = cx * S, cy * S
+        y0 = max(0, int(math.ceil(rcy - ory - 0.5)))
+        y1 = min(RW - 1, int(math.floor(rcy + ory - 0.5)))
+        for y in range(y0, y1 + 1):
+            yc = y + 0.5
+            t = (yc - rcy) / ory
+            if t * t >= 1.0:
+                continue
+            odx = orx * math.sqrt(1.0 - t * t)
+            ti = (yc - rcy) / iry
+            if ti * ti < 1.0:
+                idx = irx * math.sqrt(1.0 - ti * ti)
+                self.span(y, int(round(rcx - odx)),
+                          int(round(rcx - idx)), color)
+                self.span(y, int(round(rcx + idx)),
+                          int(round(rcx + odx)), color)
+            else:
+                self.span(y, int(round(rcx - odx)),
+                          int(round(rcx + odx)), color)
+
+    def _stamp_rows(self, r):
+        rows = self._stamps.get(r)
+        if rows is None:
+            rows = []
+            for dy in range(-r, r + 1):
+                t = (dy + 0.5) / (r + 0.5)
+                hw = int(round((r + 0.5) * math.sqrt(max(0.0, 1 - t * t))))
+                if hw > 0:
+                    rows.append((dy, hw))
+            self._stamps[r] = rows
+        return rows
+
+    def circle(self, cx, cy, r, color):
+        """Filled circle, centre/radius in 1024-space (stamp cached)."""
+        rcx, rcy = int(round(cx * S)), int(round(cy * S))
+        rr = max(1, int(round(r * S)))
+        for dy, hw in self._stamp_rows(rr):
+            self.span(rcy + dy, rcx - hw, rcx + hw, color)
+
+    def thick_line(self, points, width, color):
+        """Polyline with round joints/caps, stamped circles."""
+        r = width / 2
+        step = max(1.0, width * 0.16)
+        for i in range(len(points) - 1):
+            x0, y0 = points[i]
+            x1, y1 = points[i + 1]
+            dist = math.hypot(x1 - x0, y1 - y0)
+            n = max(1, int(dist / step))
+            for j in range(n + 1):
+                t = j / n
+                self.circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t,
+                            r, color)
+        if len(points) == 1:
+            self.circle(points[0][0], points[0][1], r, color)
+
+    def arc(self, x0, y0, x1, y1, start, end, width, color):
+        """Elliptical arc; angles in degrees, 0 at 3 o'clock, clockwise
+        (same convention as the original drawing)."""
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        sweep = end - start
+        n = max(8, int(abs(sweep) / 3))
+        pts = []
+        for i in range(n + 1):
+            a = math.radians(start + sweep * i / n)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.thick_line(pts, width, color)
+
+    def rounded_rect(self, x0, y0, x1, y1, radius, color):
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        pts = []
+        for ccx, ccy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                             (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+            for k in range(13):
+                a = math.radians(a0 + 90 * k / 12)
+                pts.append((ccx + r * math.cos(a), ccy + r * math.sin(a)))
+        self.polygon(pts, color)
 
 
 def smooth(points, closed=True, samples=14):
-    """Catmull-Rom spline through points (in 1024-space)."""
+    """Catmull-Rom spline through points (1024-space)."""
     pts = list(points)
     if closed:
         ext = [pts[-1]] + pts + [pts[0], pts[1]]
@@ -64,122 +259,80 @@ def smooth(points, closed=True, samples=14):
             y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
                        + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
                        + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
-            out.append((x * S, y * S))
+            out.append((x, y))
     if closed:
         out.append(out[0])
+    else:
+        out.append(pts[-1])
     return out
 
 
-def thick_line(d, points, width, fill):
-    """Polyline with round joints/caps. points in 1024-space."""
-    pts = [p(x, y) for x, y in points]
-    d.line(pts, fill=fill, width=int(width * S), joint="curve")
-    r = width * S / 2
-    for x, y in pts:
-        d.ellipse([x - r, y - r, x + r, y + r], fill=fill)
-
-
-def rot_ellipse(base, cx, cy, rx, ry, angle, fill):
-    """Filled ellipse rotated by angle degrees, composited on base."""
-    pad = int(max(rx, ry) * S) + 8
-    layer = Image.new("RGBA", (pad * 2, pad * 2), (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.ellipse([pad - rx * S, pad - ry * S, pad + rx * S, pad + ry * S],
-               fill=fill + (255,) if len(fill) == 3 else fill)
-    layer = layer.rotate(angle, resample=Image.BICUBIC, expand=False)
-    base.alpha_composite(layer, (int(cx * S - pad), int(cy * S - pad)))
-
-
-def draw_shadow_cat(img):
+def draw_shadow_cat(cv):
     """The betraying shadow: same cat, mid-swat, huge on the wall."""
-    layer = Image.new("RGBA", (SS, SS), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    c = SHADOW + (255,)
+    c = SHADOW
 
-    # Tail: big S-curve sweeping up behind the body (right side of shadow)
+    # Tail: big S-curve sweeping up behind the body
     tail = smooth([(465, 645), (545, 595), (560, 485), (515, 400),
                    (530, 322), (585, 285)], closed=False)
-    d.line(tail, fill=c, width=int(52 * S), joint="curve")
-    for x, y in (tail[0], tail[-1]):
-        r = 26 * S
-        d.ellipse([x - r, y - r, x + r, y + r], fill=c)
+    cv.thick_line(tail, 52, c)
 
-    # Hind leg stretched back/down, foot planted
-    thick_line(d, [(455, 620), (520, 700), (560, 770)], 64, c)
-    rot_ellipse(layer, 568, 776, 46, 22, -8, c)
-    d = ImageDraw.Draw(layer)
-    # Hind leg bent under body
-    thick_line(d, [(400, 640), (385, 725), (430, 775)], 66, c)
-    rot_ellipse(layer, 448, 780, 44, 21, -4, c)
-    d = ImageDraw.Draw(layer)
+    # Hind legs
+    cv.thick_line([(455, 620), (520, 700), (560, 770)], 64, c)
+    cv.rot_ellipse(568, 776, 46, 22, -8, c)
+    cv.thick_line([(400, 640), (385, 725), (430, 775)], 66, c)
+    cv.rot_ellipse(448, 780, 44, 21, -4, c)
 
     # Body: diagonal pear, rearing up toward the vase at upper-left
-    body = smooth([(330, 350), (430, 330), (505, 430), (510, 570),
-                   (450, 675), (350, 680), (285, 590), (285, 450)])
-    d.polygon(body, fill=c)
+    cv.polygon(smooth([(330, 350), (430, 330), (505, 430), (510, 570),
+                       (450, 675), (350, 680), (285, 590), (285, 450)]), c)
 
     # Raised foreleg reaching left/up to swat the vase
-    thick_line(d, [(330, 420), (252, 368), (196, 336)], 56, c)
-    # Paw with spread toes, just after the swat
-    d.ellipse(box(160, 300, 228, 368), fill=c)
+    cv.thick_line([(330, 420), (252, 368), (196, 336)], 56, c)
+    cv.ellipse_box(160, 300, 228, 368, c)
     for tx, ty in [(164, 310), (152, 336), (164, 362)]:
-        d.ellipse(box(tx - 17, ty - 17, tx + 17, ty + 17), fill=c)
-
+        cv.circle(tx, ty, 17, c)
 
     # Head, turned toward the vase, ears up
-    d.polygon(smooth([(268, 300), (252, 205), (330, 252)]), fill=c)   # ear L
-    d.polygon(smooth([(372, 258), (420, 178), (438, 282)]), fill=c)   # ear R
-    d.ellipse(box(252, 238, 448, 428), fill=c)
-    # Muzzle bump toward vase
-    rot_ellipse(layer, 268, 352, 52, 40, 18, c)
-    d = ImageDraw.Draw(layer)
+    cv.polygon(smooth([(268, 300), (252, 205), (330, 252)]), c)   # ear L
+    cv.polygon(smooth([(372, 258), (420, 178), (438, 282)]), c)   # ear R
+    cv.ellipse_box(252, 238, 448, 428, c)
+    cv.rot_ellipse(268, 352, 52, 40, 18, c)                        # muzzle
 
     # Falling vase silhouette, knocked clear of the paw and tipping over:
-    # drawn upright on its own layer, then rotated hard.
-    vase_layer = Image.new("RGBA", (int(460 * S), int(460 * S)), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vase_layer)
-    vx, vy = 230, 238  # vase centre on its layer (1024-space units)
+    # defined upright around its own centre, then rotated 34 degrees CCW
+    # and placed at (158, 232).
+    ang = math.radians(34)
+    ca, sa = math.cos(ang), math.sin(ang)
+
     def vp(x, y):
-        return ((vx + x) * S, (vy + y) * S)
-    body_pts = [vp(x, y) for x, y in
-                [(-34, -78), (34, -78), (30, -34), (58, 6), (52, 66),
-                 (24, 98), (-24, 98), (-52, 66), (-58, 6), (-30, -34)]]
-    # smooth the body via the spline helper in layer space
+        return (158 + x * ca + y * sa, 232 - x * sa + y * ca)
+
     raw = [(-34, -78), (34, -78), (30, -34), (58, 6), (52, 66),
            (24, 98), (-24, 98), (-52, 66), (-58, 6), (-30, -34)]
-    sp = smooth([(vx + x, vy + y) for x, y in raw])
-    vd.polygon(sp, fill=c)
-    vd.ellipse([(vx - 42) * S, (vy - 96) * S, (vx + 42) * S, (vy - 66) * S],
-               fill=c)  # rim
+    cv.polygon([vp(x, y) for x, y in smooth(raw)], c)
+    rim_cx, rim_cy = vp(0, -81)
+    cv.rot_ellipse(rim_cx, rim_cy, 42, 15, 34, c)                 # rim
     # Stems + flower heads bursting from the mouth
     for fx, fy, fr in [(-56, -142, 26), (0, -164, 30), (56, -136, 24)]:
-        vd.line([vp(0, -84), vp(fx, fy + 10)], fill=c, width=int(12 * S))
-        for k in range(5):  # petal cluster so it reads as a flower in silhouette
+        cv.thick_line([vp(0, -84), vp(fx, fy + 10)], 12, c)
+        for k in range(5):  # petal cluster reads as a flower in silhouette
             a = math.radians(k * 72 - 90)
-            px, py = vx + fx + fr * 0.62 * math.cos(a), vy + fy + fr * 0.62 * math.sin(a)
-            vd.ellipse([(px - fr * 0.55) * S, (py - fr * 0.55) * S,
-                        (px + fr * 0.55) * S, (py + fr * 0.55) * S], fill=c)
-    vase_layer = vase_layer.rotate(34, resample=Image.BICUBIC, expand=True)
-    layer.alpha_composite(vase_layer,
-                          (int(158 * S - vase_layer.width / 2),
-                           int(232 * S - vase_layer.height / 2)))
-    d = ImageDraw.Draw(layer)
+            px, py = vp(fx + fr * 0.62 * math.cos(a),
+                        fy + fr * 0.62 * math.sin(a))
+            cv.circle(px, py, fr * 0.55, c)
     # Motion ticks trailing the falling vase
-    for mx, my, ang in [(58, 348, 55), (104, 374, 55), (152, 392, 55)]:
-        a = math.radians(ang)
-        thick_line(d, [(mx, my), (mx + 34 * math.cos(a), my + 34 * math.sin(a))],
-                   11, c)
-
-    # Soften slightly so it reads as a shadow, keep alpha strong
-    layer = layer.filter(ImageFilter.GaussianBlur(2.2 * S))
-    img.alpha_composite(layer)
+    for mx, my in [(58, 348), (104, 374), (152, 392)]:
+        a = math.radians(55)
+        cv.thick_line([(mx, my),
+                       (mx + 34 * math.cos(a), my + 34 * math.sin(a))],
+                      11, c)
 
 
-def draw_shards(d):
+def draw_shards(cv):
     """The real, broken vase on the floor under the shadow."""
     # Puddle
-    d.ellipse(box(52, 832, 420, 900), fill=WATER)
-    d.ellipse(box(104, 846, 352, 890), fill=(178, 222, 238))
+    cv.ellipse_box(52, 832, 420, 900, WATER)
+    cv.ellipse_box(104, 846, 352, 890, (178, 222, 238))
     # Shards: coral polygons with darker facet lines
     shards = [
         [(96, 852), (168, 824), (196, 862), (140, 880), (100, 874)],
@@ -189,202 +342,221 @@ def draw_shards(d):
         [(66, 884), (118, 872), (128, 898), (76, 904)],
     ]
     for sh in shards:
-        d.polygon([p(x, y) for x, y in sh], fill=CORAL)
-        d.line([p(*sh[0]), p(*sh[2])], fill=CORAL_D, width=int(5 * S))
+        cv.polygon(sh, CORAL)
+        cv.thick_line([sh[0], sh[2]], 5, CORAL_D)
     # Big curved belly shard, cream stripe still on it
-    d.polygon(smooth([(196, 880), (214, 826), (268, 812), (292, 852),
-                      (262, 884), (218, 892)]), fill=CORAL)
-    thick_line(d, [(222, 884), (246, 824)], 10, CREAM_FUR)
+    cv.polygon(smooth([(196, 880), (214, 826), (268, 812), (292, 852),
+                       (262, 884), (218, 892)]), CORAL)
+    cv.thick_line([(222, 884), (246, 824)], 10, CREAM_FUR)
     # Vase neck, intact-ish, lying on its side
-    d.polygon(smooth([(330, 826), (392, 812), (404, 842), (352, 862),
-                      (326, 850)]), fill=CORAL)
-    d.ellipse(box(384, 810, 414, 850), fill=CORAL_D)
+    cv.polygon(smooth([(330, 826), (392, 812), (404, 842), (352, 862),
+                       (326, 850)]), CORAL)
+    cv.ellipse_box(384, 810, 414, 850, CORAL_D)
     # Spilled flowers: stems + heads
-    thick_line(d, [(250, 856), (180, 838), (128, 846)], 9, GREEN)
-    thick_line(d, [(262, 866), (206, 884), (160, 884)], 9, GREEN)
-    thick_line(d, [(270, 850), (330, 830), (372, 836)], 9, GREEN)
-    for fx, fy, col in [(116, 846, (244, 114, 160)), (148, 886, (250, 196, 60)),
+    cv.thick_line([(250, 856), (180, 838), (128, 846)], 9, GREEN)
+    cv.thick_line([(262, 866), (206, 884), (160, 884)], 9, GREEN)
+    cv.thick_line([(270, 850), (330, 830), (372, 836)], 9, GREEN)
+    for fx, fy, col in [(116, 846, (244, 114, 160)),
+                        (148, 886, (250, 196, 60)),
                         (384, 836, (244, 114, 160))]:
         for k in range(5):
             a = math.radians(k * 72 - 90)
-            px, py = fx + 17 * math.cos(a), fy + 17 * math.sin(a)
-            d.ellipse(box(px - 15, py - 15, px + 15, py + 15), fill=col)
-        d.ellipse(box(fx - 11, fy - 11, fx + 11, fy + 11), fill=(255, 243, 219))
+            cv.circle(fx + 17 * math.cos(a), fy + 17 * math.sin(a), 15, col)
+        cv.circle(fx, fy, 11, (255, 243, 219))
 
 
-def draw_cat(img):
+def draw_cat(cv):
     """The defendant: prim, haloed, bow-tied, eyes serenely half-closed."""
-    d = ImageDraw.Draw(img)
     cx = 712  # cat centre x
 
     # Ground shadow + rug
-    d.ellipse(box(500, 852, 940, 928), fill=(0, 0, 0, 60))
-    d.ellipse(box(462, 832, 968, 942), fill=TEAL)
-    d.ellipse(box(502, 848, 928, 928), fill=TEAL_D)
-    d.ellipse(box(544, 862, 886, 916), fill=TEAL)
+    cv.ellipse_box(500, 852, 940, 928, (0, 0, 0, 60))
+    cv.ellipse_box(462, 832, 968, 942, TEAL)
+    cv.ellipse_box(502, 848, 928, 928, TEAL_D)
+    cv.ellipse_box(544, 862, 886, 916, TEAL)
 
     # Tail curling neatly around the front, striped, tip up
     tail = smooth([(858, 800), (905, 858), (855, 905), (730, 918),
                    (612, 905), (565, 868)], closed=False)
-    d.line(tail, fill=ORANGE_D, width=int(64 * S), joint="curve")
-    d.line(tail, fill=ORANGE, width=int(54 * S), joint="curve")
-    for x, y in (tail[0], tail[-1]):
-        r = 28 * S
-        d.ellipse([x - r, y - r, x + r, y + r], fill=ORANGE)
-    # Tail stripes (short arcs across the tail)
+    cv.thick_line(tail, 64, ORANGE_D)
+    cv.thick_line(tail, 54, ORANGE)
     for tx, ty, ang in [(888, 845, 40), (800, 898, 80), (680, 908, 95),
                         (592, 888, 130)]:
         a = math.radians(ang)
-        thick_line(d, [(tx - 24 * math.cos(a), ty - 24 * math.sin(a)),
+        cv.thick_line([(tx - 24 * math.cos(a), ty - 24 * math.sin(a)),
                        (tx + 24 * math.cos(a), ty + 24 * math.sin(a))],
-                   15, ORANGE_D)
+                      15, ORANGE_D)
 
     # Body: upright pear
-    body = smooth([(cx, 470), (800, 520), (855, 660), (848, 810),
-                   (770, 882), (650, 882), (575, 810), (568, 655),
-                   (622, 520)])
-    d.polygon(body, fill=ORANGE)
+    cv.polygon(smooth([(cx, 470), (800, 520), (855, 660), (848, 810),
+                       (770, 882), (650, 882), (575, 810), (568, 655),
+                       (622, 520)]), ORANGE)
     # Haunches
-    rot_ellipse(img, 600, 790, 78, 105, 18, ORANGE)
-    rot_ellipse(img, 824, 790, 78, 105, -18, ORANGE)
-    d = ImageDraw.Draw(img)
+    cv.rot_ellipse(600, 790, 78, 105, 18, ORANGE)
+    cv.rot_ellipse(824, 790, 78, 105, -18, ORANGE)
     # Cream chest/belly
-    belly = smooth([(cx, 545), (775, 610), (782, 750), (740, 855),
-                    (682, 855), (642, 750), (650, 610)])
-    d.polygon(belly, fill=CREAM_FUR)
+    cv.polygon(smooth([(cx, 545), (775, 610), (782, 750), (740, 855),
+                       (682, 855), (642, 750), (650, 610)]), CREAM_FUR)
     # Side stripes
     for sx, sy, ang in [(592, 640, 25), (588, 705, 15), (832, 640, -25),
                         (836, 705, -15)]:
         a = math.radians(ang)
-        thick_line(d, [(sx - 30 * math.cos(a), sy - 30 * math.sin(a)),
+        cv.thick_line([(sx - 30 * math.cos(a), sy - 30 * math.sin(a)),
                        (sx + 30 * math.cos(a), sy + 30 * math.sin(a))],
-                   16, ORANGE_D)
+                      16, ORANGE_D)
 
     # Front legs: straight, together, paws side by side -- very proper
     for lx in (668, 728):
-        d.rounded_rectangle(box(lx, 700, lx + 52, 880), radius=int(24 * S),
-                            fill=ORANGE)
-        d.rounded_rectangle(box(lx, 700, lx + 52, 880), radius=int(24 * S),
-                            outline=ORANGE_D, width=int(5 * S))
+        cv.rounded_rect(lx - 2.5, 697.5, lx + 54.5, 882.5, 26.5, ORANGE_D)
+        cv.rounded_rect(lx, 700, lx + 52, 880, 24, ORANGE)
     for px in (694, 754):
-        d.ellipse(box(px - 40, 852, px + 40, 898), fill=ORANGE_L)
+        cv.ellipse_box(px - 40, 852, px + 40, 898, ORANGE_L)
         for toe in (-16, 0, 16):
-            d.line([p(px + toe, 866), p(px + toe, 888)], fill=ORANGE_D,
-                   width=int(5 * S))
+            cv.thick_line([(px + toe, 866), (px + toe, 888)], 5, ORANGE_D)
     # Hind paws peeking out
     for px in (596, 828):
-        d.ellipse(box(px - 52, 848, px + 52, 900), fill=ORANGE)
+        cv.ellipse_box(px - 52, 848, px + 52, 900, ORANGE)
         for toe in (-22, 0, 22):
-            d.line([p(px + toe, 864), p(px + toe, 888)], fill=ORANGE_D,
-                   width=int(5 * S))
+            cv.thick_line([(px + toe, 864), (px + toe, 888)], 5, ORANGE_D)
 
     # Ears
-    d.polygon(smooth([(596, 392), (578, 268), (688, 330)]), fill=ORANGE)
-    d.polygon(smooth([(828, 392), (846, 268), (736, 330)]), fill=ORANGE)
-    d.polygon(smooth([(610, 368), (602, 300), (662, 338)]), fill=PINK)
-    d.polygon(smooth([(814, 368), (822, 300), (762, 338)]), fill=PINK)
+    cv.polygon(smooth([(596, 392), (578, 268), (688, 330)]), ORANGE)
+    cv.polygon(smooth([(828, 392), (846, 268), (736, 330)]), ORANGE)
+    cv.polygon(smooth([(610, 368), (602, 300), (662, 338)]), PINK)
+    cv.polygon(smooth([(814, 368), (822, 300), (762, 338)]), PINK)
 
     # Head: big round, chin up
-    d.ellipse(box(572, 300, 852, 580), fill=ORANGE)
+    cv.ellipse_box(572, 300, 852, 580, ORANGE)
     # Forehead stripes
     for sx in (668, 712, 756):
-        thick_line(d, [(sx, 318), (sx, 362)], 15, ORANGE_D)
+        cv.thick_line([(sx, 318), (sx, 362)], 15, ORANGE_D)
     # Cheek stripes
-    thick_line(d, [(584, 452), (632, 462)], 14, ORANGE_D)
-    thick_line(d, [(840, 452), (792, 462)], 14, ORANGE_D)
+    cv.thick_line([(584, 452), (632, 462)], 14, ORANGE_D)
+    cv.thick_line([(840, 452), (792, 462)], 14, ORANGE_D)
 
     # Muzzle
-    rot_ellipse(img, 712, 512, 96, 62, 0, CREAM_FUR)
-    d = ImageDraw.Draw(img)
+    cv.rot_ellipse(712, 512, 96, 62, 0, CREAM_FUR)
     # Nose + smug little mouth, pursed as if whistling innocently
-    d.polygon(smooth([(694, 486), (730, 486), (712, 508)]), fill=PINK)
-    d.arc(box(676, 496, 712, 534), start=20, end=150, fill=INK,
-          width=int(7 * S))
-    d.arc(box(712, 496, 748, 534), start=30, end=160, fill=INK,
-          width=int(7 * S))
+    cv.polygon(smooth([(694, 486), (730, 486), (712, 508)]), PINK)
+    cv.arc(676, 496, 712, 534, 20, 150, 7, INK)
+    cv.arc(712, 496, 748, 534, 30, 160, 7, INK)
 
     # Eyes: serenely half-closed arcs, brows raised high -- pure innocence
     for ex in (648, 776):
-        d.arc(box(ex - 42, 408, ex + 42, 472), start=15, end=165, fill=INK,
-              width=int(11 * S))
-        # eyelid line above
-        d.arc(box(ex - 44, 396, ex + 44, 458), start=25, end=155,
-              fill=ORANGE_D, width=int(7 * S))
-        # raised brow
-        d.arc(box(ex - 40, 362, ex + 40, 410), start=200, end=340, fill=INK,
-              width=int(8 * S))
+        cv.arc(ex - 42, 408, ex + 42, 472, 15, 165, 11, INK)
+        cv.arc(ex - 44, 396, ex + 44, 458, 25, 155, 7, ORANGE_D)
+        cv.arc(ex - 40, 362, ex + 40, 410, 200, 340, 8, INK)
     # Blush
-    rot_ellipse(img, 612, 492, 34, 18, -12, (250, 170, 150, 160))
-    rot_ellipse(img, 812, 492, 34, 18, 12, (250, 170, 150, 160))
-    d = ImageDraw.Draw(img)
+    cv.rot_ellipse(612, 492, 34, 18, -12, (250, 170, 150, 160))
+    cv.rot_ellipse(812, 492, 34, 18, 12, (250, 170, 150, 160))
 
     # Whiskers, perfectly tidy
     for wy, tilt in [(478, -14), (500, 0), (522, 14)]:
-        thick_line(d, [(648, wy), (562, wy + tilt)], 5, (172, 128, 86))
-        thick_line(d, [(776, wy), (862, wy + tilt)], 5, (172, 128, 86))
+        cv.thick_line([(648, wy), (562, wy + tilt)], 5, (172, 128, 86))
+        cv.thick_line([(776, wy), (862, wy + tilt)], 5, (172, 128, 86))
 
     # Bow tie at the throat
-    d.polygon(smooth([(712, 588), (648, 552), (648, 624)]), fill=TEAL)
-    d.polygon(smooth([(712, 588), (776, 552), (776, 624)]), fill=TEAL)
-    d.polygon(smooth([(712, 588), (660, 562), (660, 614)]), fill=TEAL_D)
-    d.polygon(smooth([(712, 588), (764, 562), (764, 614)]), fill=TEAL_D)
-    d.ellipse(box(694, 568, 730, 608), fill=TEAL_D)
+    cv.polygon(smooth([(712, 588), (648, 552), (648, 624)]), TEAL)
+    cv.polygon(smooth([(712, 588), (776, 552), (776, 624)]), TEAL)
+    cv.polygon(smooth([(712, 588), (660, 562), (660, 614)]), TEAL_D)
+    cv.polygon(smooth([(712, 588), (764, 562), (764, 614)]), TEAL_D)
+    cv.ellipse_box(694, 568, 730, 608, TEAL_D)
 
-    # Halo, tilted just so, with a soft glow
-    glow = Image.new("RGBA", (SS, SS), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse(box(612, 196, 812, 262), outline=GOLD + (140,),
-               width=int(34 * S))
-    glow = glow.filter(ImageFilter.GaussianBlur(14 * S))
-    img.alpha_composite(glow)
-    d = ImageDraw.Draw(img)
-    d.ellipse(box(618, 204, 806, 256), outline=GOLD, width=int(17 * S))
-    d.ellipse(box(618, 204, 806, 256), outline=(255, 226, 140),
-              width=int(6 * S))
+    # Halo, tilted just so, with a soft glow (fading alpha rings)
+    for i in range(9):
+        grow = 36 - 4 * i
+        cv.ring(712, 230, 94 + grow * 0.6, 26 + grow * 0.35,
+                17 + grow, GOLD + (10 + 7 * i,))
+    cv.ring(712, 230, 94, 26, 17, GOLD)
+    cv.ring(712, 230, 94, 26, 6, (255, 226, 140))
 
     # One innocent whistle note drifting from the mouth
     nx, ny = 918, 428
-    rot_ellipse(img, nx, ny, 20, 15, -20, INK)
-    d = ImageDraw.Draw(img)
-    thick_line(d, [(nx + 18, ny - 6), (nx + 18, ny - 74)], 8, INK)
-    d.polygon(smooth([(nx + 18, ny - 74), (nx + 52, ny - 62),
-                      (nx + 50, ny - 34), (nx + 18, ny - 44)]), fill=INK)
+    cv.rot_ellipse(nx, ny, 20, 15, -20, INK)
+    cv.thick_line([(nx + 18, ny - 6), (nx + 18, ny - 74)], 8, INK)
+    cv.polygon(smooth([(nx + 18, ny - 74), (nx + 52, ny - 62),
+                       (nx + 50, ny - 34), (nx + 18, ny - 44)]), INK)
 
 
-def main():
-    img = Image.new("RGBA", (SS, SS), CREAM + (255,))
-    d = ImageDraw.Draw(img)
+def render():
+    cv = Canvas(CREAM)
 
     # Wall: warm cream with subtle vertical panels
     for x in range(0, 1025, 128):
-        d.line([p(x, 0), p(x, 800)], fill=CREAM_D, width=int(4 * S))
+        cv.rect(x - 2, 0, x + 2, 800, CREAM_D)
     # Light rays from upper right (the lamp that casts the shadow)
-    rays = Image.new("RGBA", (SS, SS), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(rays)
     for x0 in (700, 860, 1000):
-        rd.polygon([p(x0, 0), p(x0 + 130, 0), p(x0 - 330, 800),
-                    p(x0 - 470, 800)], fill=(255, 240, 190, 52))
-    img.alpha_composite(rays)
-    d = ImageDraw.Draw(img)
+        cv.polygon([(x0, 0), (x0 + 130, 0), (x0 - 330, 800),
+                    (x0 - 470, 800)], (255, 240, 190, 52))
 
     # Floor + baseboard
-    d.rectangle(box(0, 800, 1024, 1024), fill=FLOOR)
+    cv.rect(0, 800, 1024, 1024, FLOOR)
     for y in (856, 920, 984):
-        d.line([p(0, y), p(1024, y)], fill=FLOOR_D, width=int(5 * S))
+        cv.rect(0, y - 2.5, 1024, y + 2.5, FLOOR_D)
     for x in (150, 430, 700, 940):
-        d.line([p(x, 800), p(x - 60, 1024)], fill=FLOOR_D, width=int(5 * S))
-    d.rectangle(box(0, 776, 1024, 802), fill=(255, 248, 232))
-    d.line([p(0, 776), p(1024, 776)], fill=CREAM_D, width=int(5 * S))
+        cv.thick_line([(x, 800), (x - 60, 1024)], 5, FLOOR_D)
+    cv.rect(0, 776, 1024, 802, (255, 248, 232))
+    cv.rect(0, 773.5, 1024, 778.5, CREAM_D)
 
-    draw_shadow_cat(img)
-    d = ImageDraw.Draw(img)
-    draw_shards(d)
-    draw_cat(img)
+    draw_shadow_cat(cv)
+    draw_shards(cv)
+    draw_cat(cv)
+    return cv
 
-    out = img.convert("RGB").resize((W, H), Image.LANCZOS)
+
+def downsample(planes):
+    """Box-downsample SxS blocks; returns three 1024x1024 planes."""
+    out = []
+    half = (S * S) // 2
+    div = S * S
+    for plane in planes:
+        res = bytearray(W * H)
+        for oy in range(H):
+            rows = [plane[(oy * S + k) * RW:(oy * S + k + 1) * RW]
+                    for k in range(S)]
+            cols = []
+            for row in rows:
+                for k in range(S):
+                    cols.append(row[k::S])
+            res[oy * W:(oy + 1) * W] = bytes(
+                (sum(vals) + half) // div for vals in zip(*cols))
+        out.append(res)
+    return out
+
+
+def write_png(path, planes):
+    """Hand-rolled PNG encoder: 8-bit RGB, Sub filter, zlib level 9."""
+    raw = bytearray()
+    for y in range(H):
+        row = bytearray(W * 3)
+        for ch in range(3):
+            row[ch::3] = planes[ch][y * W:(y + 1) * W]
+        # Sub filter: each byte minus the byte 3 positions earlier.
+        filt = bytearray(W * 3)
+        filt[0:3] = row[0:3]
+        filt[3:] = bytes((a - b) & 0xFF
+                         for a, b in zip(row[3:], row[:-3]))
+        raw.append(1)
+        raw += filt
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def main():
+    cv = render()
+    planes = downsample(cv.planes)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    out.save(os.path.join(out_dir, "entry.png"), "PNG", optimize=True)
+    write_png(os.path.join(out_dir, "entry.png"), planes)
 
 
 if __name__ == "__main__":
